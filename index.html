@@ -688,8 +688,9 @@
     gap: 16px; flex-wrap: wrap;
     transition: transform .35s cubic-bezier(.22,.61,.36,1), opacity .3s ease;
     opacity: 0;
+    pointer-events: none;
   }
-  .install-banner.show { transform: translateX(-50%) translateY(0); opacity: 1; }
+  .install-banner.show { transform: translateX(-50%) translateY(0); opacity: 1; pointer-events: auto; }
   .install-banner-content { display: flex; align-items: center; gap: 14px; flex: 1; min-width: 200px; }
   .install-banner-icon {
     width: 52px; height: 52px;
@@ -894,6 +895,9 @@ let state = defaultState();
 let searchQueries = { ver: '' };
 let selectedTypes = { mes: 'moto' };
 let inicioSearchQuery = '';
+let pendingImport = null;
+let pendingImportFixed = 0;
+let pendingMigrationToast = 0;
 
 let registerSelectedStatus = 'pendiente';
 
@@ -916,6 +920,9 @@ function loadState() {
       if (!state.settings) state.settings = defaultState().settings;
       if (!state.settings.reminderMessage) state.settings.reminderMessage = DEFAULT_MESSAGE;
 
+      const dueDatesMigrated = normalizeMonthlyVehicles(state.activeMonths);
+      pendingMigrationToast = lastRealignedCount;
+
       // ✅ FIX #20: resetear notificaciones si cambió el día
       const today = todayKey();
       if (state.notifiedTodayDate !== today) {
@@ -924,8 +931,8 @@ function loadState() {
       }
 
       // ✅ FIX #13: normalizar placas al cargar (por si vienen de un JSON viejo)
-      state.activeMonths.forEach(v => { v.plate = normalizePlate(v.plate); });
       state.history.forEach(h => { h.plate = normalizePlate(h.plate); });
+      if (dueDatesMigrated) saveState();
     }
   } catch (e) { console.warn('Error cargando estado:', e); }
 }
@@ -980,20 +987,76 @@ function plateExists(plate, excludeId = null) {
 }
 
 /* ==================================================================
-   LÓGICA DE VENCIMIENTO (UNIFICADA)
-   ✅ FIX #2: una sola fuente de verdad. Regla:
-   - Si lastPaidMonth === mes actual → el próximo vencimiento es el mes siguiente.
-   - Si no → el próximo vencimiento es este mes (aunque ya haya pasado).
-   - nextDueDate (si existe) siempre gana como fuente de verdad.
+   LÓGICA DE VENCIMIENTO
+   nextDueDate es la fuente de verdad. Para respaldos antiguos se reconstruye
+   el próximo ciclo desde el último pago o desde la fecha de registro.
 ================================================================== */
-function addCalendarMonth(date) {
+function monthlyDueDate(year, month, paymentDay) {
+  const lastDay = new Date(year, month + 1, 0).getDate();
+  return new Date(year, month, Math.min(paymentDay, lastDay), 23, 59, 59, 999);
+}
+
+function addCalendarMonth(date, paymentDay = date.getDate()) {
   const source = new Date(date);
-  const day = source.getDate();
   const target = new Date(source.getFullYear(), source.getMonth() + 1, 1);
   const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+  const day = Math.max(1, Math.min(31, Number(paymentDay) || source.getDate()));
   target.setDate(Math.min(day, lastDay));
   target.setHours(23, 59, 59, 999);
   return target;
+}
+
+// Retrocede un mes conservando el día de pago (ajusta a fin de mes si hace falta).
+function subtractCalendarMonth(date, paymentDay = date.getDate()) {
+  const source = new Date(date);
+  const target = new Date(source.getFullYear(), source.getMonth() - 1, 1);
+  const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+  const day = Math.max(1, Math.min(31, Number(paymentDay) || source.getDate()));
+  target.setDate(Math.min(day, lastDay));
+  target.setHours(23, 59, 59, 999);
+  return target;
+}
+
+function pluralDays(n) { return n + (n === 1 ? ' día' : ' días'); }
+
+// true  => el día de vencimiento cuenta como el primer día sin pagar:
+//          vencía el 1 y hoy es 3 => "Atrasado 3 días" (días 1, 2 y 3).
+// false => diferencia exacta de calendario: del 1 al 3 => "Atrasado 2 días".
+const COUNT_DUE_DAY_AS_LATE = true;
+
+// Días de atraso a partir de getDaysRemaining() (que es negativo si ya pasó).
+function lateDays(days) {
+  if (days >= 0) return 0;
+  return Math.abs(days) + (COUNT_DUE_DAY_AS_LATE ? 1 : 0);
+}
+
+// Texto único para "faltan X días" / "lleva X días de atraso".
+function dueLabel(days) {
+  if (days === 0) return 'Vence HOY';
+  if (days === 1) return 'Vence mañana';
+  if (days > 1) return 'Faltan ' + pluralDays(days);
+  return 'Atrasado ' + pluralDays(lateDays(days));
+}
+
+// Los respaldos creados con la lógica anterior guardan vencimientos "corridos"
+// (ej.: día de pago 1, pero vence el 7 porque pagó tarde el 7). Esto los devuelve
+// al día de pago del cliente sin tocar lo que ya estaba pagado: toma la última
+// fecha de pago (día de pago) que sea igual o anterior a la guardada.
+function realignDueDateToPaymentDay(v) {
+  const paymentDay = Number(v.paymentDay);
+  if (!(paymentDay >= 1 && paymentDay <= 31)) return false;
+  const stored = new Date(v.nextDueDate);
+  if (isNaN(stored.getTime())) return false;
+  let aligned = monthlyDueDate(stored.getFullYear(), stored.getMonth(), paymentDay);
+  if (aligned.getTime() > stored.getTime()) {
+    aligned = monthlyDueDate(stored.getFullYear(), stored.getMonth() - 1, paymentDay);
+  }
+  const sameDay = aligned.getFullYear() === stored.getFullYear()
+    && aligned.getMonth() === stored.getMonth()
+    && aligned.getDate() === stored.getDate();
+  if (sameDay) return false;
+  v.nextDueDate = aligned.toISOString();
+  return true;
 }
 
 function getNextPaymentDate(v) {
@@ -1003,25 +1066,31 @@ function getNextPaymentDate(v) {
   }
 
   const today = new Date();
-  const todayMonth = monthKey(today);
   const paymentDay = Math.max(1, Math.min(31, Number(v.paymentDay) || 1));
-  const paidThisMonth = (v.lastPaidMonth === todayMonth);
-
+  const paidMonth = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(v.lastPaidMonth || '');
+  const startDate = v.startDate ? new Date(v.startDate) : null;
   let baseYear = today.getFullYear();
   let baseMonth = today.getMonth();
-  if (paidThisMonth) baseMonth += 1;
 
-  const maxDay = new Date(baseYear, baseMonth + 1, 0).getDate();
-  const targetDay = Math.min(paymentDay, maxDay);
-  return new Date(baseYear, baseMonth, targetDay, 23, 59, 59, 999);
+  if (paidMonth) {
+    baseYear = Number(paidMonth[1]);
+    // The YYYY-MM value is 1-based; that number is the zero-based next month.
+    baseMonth = Number(paidMonth[2]);
+  } else if (startDate && !isNaN(startDate.getTime())) {
+    baseYear = startDate.getFullYear();
+    baseMonth = startDate.getMonth();
+  }
+
+  return monthlyDueDate(baseYear, baseMonth, paymentDay);
 }
 
 function getDaysRemaining(dueDate) {
   const due = dueDate instanceof Date ? new Date(dueDate) : new Date(dueDate);
+  if (isNaN(due.getTime())) return NaN;
   const today = new Date();
-  due.setHours(0, 0, 0, 0);
-  today.setHours(0, 0, 0, 0);
-  return Math.round((due - today) / 86400000);
+  const dueDay = Date.UTC(due.getFullYear(), due.getMonth(), due.getDate());
+  const todayDay = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  return Math.round((dueDay - todayDay) / 86400000);
 }
 
 function getNextDueDate(v) {
@@ -1030,16 +1099,12 @@ function getNextDueDate(v) {
 
 function isDueNow(v) {
   if (!v) return false;
-  const due = getNextDueDate(v);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  due.setHours(0, 0, 0, 0);
-  return due <= today;
+  return getDaysRemaining(getNextDueDate(v)) <= 0;
 }
 
-// ✅ FIX #10: helper para saber si está pagado el ciclo actual (basado en nextDueDate)
+// Un vencimiento futuro por sí solo no confirma que se haya registrado un pago.
 function isPaidCurrentCycle(v) {
-  return !isDueNow(v);
+  return Boolean(v && v.lastPaidMonth && !isDueNow(v));
 }
 
 /* ==================================================================
@@ -1074,7 +1139,7 @@ function showModal(title, bodyHtml, iconSvg = ICONS.checkCircle, footerHtml = nu
   $('#modalFooter').innerHTML = footerHtml || `<button class="btn btn-primary" onclick="closeModal()">Aceptar</button>`;
   $('#modalWrap').classList.add('active');
 }
-function closeModal() { $('#modalWrap').classList.remove('active'); }
+function closeModal() { $('#modalWrap').classList.remove('active'); pendingImport = null; }
 
 let toastTimer;
 function showToast(msg) {
@@ -1101,6 +1166,22 @@ function switchTab(tabId) {
 
 function normalizePlate(str) {
   return String(str || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+}
+
+let lastRealignedCount = 0;
+function normalizeMonthlyVehicles(vehicles) {
+  let changes = 0;
+  lastRealignedCount = 0;
+  vehicles.forEach(v => {
+    v.plate = normalizePlate(v.plate);
+    v.paymentDay = Number(v.paymentDay) || v.paymentDay;
+    if (!v.nextDueDate || isNaN(new Date(v.nextDueDate).getTime())) {
+      v.nextDueDate = getNextDueDate(v).toISOString();
+      changes++;
+    }
+    if (realignDueDateToPaymentDay(v)) { changes++; lastRealignedCount++; }
+  });
+  return changes;
 }
 
 /* ==================================================================
@@ -1229,7 +1310,6 @@ function renderInicio() {
     dueList.forEach(v => {
       const dueDate = getNextDueDate(v);
       const days = getDaysRemaining(dueDate);
-      const daysLate = Math.abs(days);
       const isToday = fmtDate(dueDate) === todayStr;
       const amount = getMonthlyAmount(v);
       const icon = v.type === 'moto' ? ICONS.moto : ICONS.car;
@@ -1241,9 +1321,7 @@ function renderInicio() {
         ? `<a href="${waLink}" target="_blank" rel="noopener" class="btn-wa" aria-label="Enviar WhatsApp" title="Enviar WhatsApp" style="min-height:44px;min-width:44px;padding:10px">${ICONS.whatsapp}</a>`
         : '';
 
-      let msg;
-      if (isToday) msg = 'Vence HOY';
-      else msg = 'Vencido hace ' + daysLate + ' día' + (daysLate !== 1 ? 's' : '');
+      const msg = dueLabel(days);
 
       html += `
         <div class="alert-card">
@@ -1255,7 +1333,7 @@ function renderInicio() {
                 ${v.name ? `<span class="customer-name">${escapeHtml(v.name)}</span>` : ''}
               </div>
               <div class="alert-msg">${msg}</div>
-              <div class="alert-sub">Valor: ${fmtMoney(amount)} · Día de pago: ${v.paymentDay || '—'}</div>
+              <div class="alert-sub">Vencimiento: ${fmtDate(dueDate)} · Valor: ${fmtMoney(amount)} · Día de pago: ${v.paymentDay || '—'}</div>
             </div>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end">
@@ -1294,6 +1372,7 @@ function renderInicio() {
                 <span class="plate" style="font-size:20px">${escapeHtml(v.plate)}</span>
                 <span class="type-chip">${v.type}</span>
               </div>
+              <div class="sub" style="color:var(--warn);font-weight:800">${dueLabel(days)} · ${fmtDate(getNextDueDate(v))}</div>
               <div class="sub">${escapeHtml(v.name || '—')} · ${fmtMoney(amount)} · Día ${v.paymentDay}</div>
             </div>
           </div>
@@ -1536,8 +1615,8 @@ function renderVer() {
 
       let statusText;
       if (isToday) statusText = 'VENCE HOY';
-      else if (due) statusText = 'VENCIDO (' + Math.abs(days) + 'd)';
-      else statusText = days + ' días';
+      else if (due) statusText = 'ATRASADO ' + pluralDays(lateDays(days));
+      else statusText = days === 1 ? 'Mañana' : pluralDays(days);
 
       return `
         <tr class="${due ? 'row-due' : 'row-ok'}">
@@ -1554,6 +1633,7 @@ function renderVer() {
             <span class="${due ? 'status-due' : 'status-ok'}">
               ${statusText}
             </span>
+            <div class="type-label">${fmtDate(dueDate)}</div>
           </td>
           <td class="center">
             <input type="number" min="0" step="100" value="${amount}"
@@ -1593,7 +1673,7 @@ function renderVer() {
           <thead>
             <tr>
               <th>Placa / Cliente</th>
-              <th class="center">Días</th>
+              <th class="center">Vencimiento</th>
               <th class="center">Monto</th>
               <th class="center">Día pago</th>
               <th class="right">Acciones</th>
@@ -1625,6 +1705,17 @@ function confirmPay(id) {
   const v = state.activeMonths.find(x => x.id === id);
   if (!v) return;
   const amount = getMonthlyAmount(v);
+  const curDue = getNextDueDate(v);
+  const newDue = addCalendarMonth(curDue, Number(v.paymentDay) || curDue.getDate());
+  // Aviso si ya se registró un pago hoy para este vehículo (evita pagos duplicados por error).
+  const todayStr = todayKey();
+  const paidToday = state.history.some(h =>
+    (h.vehicleId ? h.vehicleId === v.id : h.plate === v.plate) && h.entryTime === todayStr
+  );
+  const dupWarn = paidToday ? `
+    <div style="margin-top:14px;background:var(--danger-bg);color:var(--danger);border-radius:12px;padding:12px;text-align:center;font-weight:800;font-size:15px">
+      Ya se registró un pago hoy para este vehículo. ¿Seguro que quieres registrar otro?
+    </div>` : '';
 
   const body = `
     <p style="text-align:center;font-size:18px;margin-bottom:14px">¿Registrar el pago de esta mensualidad?</p>
@@ -1633,6 +1724,11 @@ function confirmPay(id) {
       <div style="font-size:15px;color:var(--text-muted);margin-top:2px">${escapeHtml(v.name || '—')} · ${v.type}</div>
       <div style="font-size:20px;font-weight:800;color:var(--success);margin-top:8px">${fmtMoney(amount)}</div>
     </div>
+    <div style="margin-top:14px;font-size:15px;color:var(--text-muted);text-align:center;line-height:1.6">
+      Vencimiento actual: <b>${fmtDate(curDue)}</b> (${dueLabel(getDaysRemaining(curDue))})<br>
+      Nuevo vencimiento: <b>${fmtDate(newDue)}</b>
+    </div>
+    ${dupWarn}
   `;
 
   const footer = `
@@ -1655,7 +1751,7 @@ function openEditModal(id) {
   const selCarro = !isMoto ? 'background:var(--accent);color:#111111;border-color:#111111' : '';
   const txt = 'background:var(--border);color:var(--text);border-color:transparent';
 
-  // ✅ FIX #10: usar isDueNow (basado en nextDueDate) en lugar de lastPaidMonth
+  // Confirmar el pago con el registro del pago, no solo con un vencimiento futuro.
   const paidCurrent = isPaidCurrentCycle(v);
 
   const undoBlock = paidCurrent ? `
@@ -1810,7 +1906,8 @@ function saveEdit() {
     return;
   }
 
-  const dayChanged = v.paymentDay !== paymentDay;
+  const dayChanged = Number(v.paymentDay) !== paymentDay;
+  const previousDue = getNextDueDate(v);
 
   v.plate = plate;
   v.name = name;
@@ -1820,8 +1917,10 @@ function saveEdit() {
   v.type = type;
 
   if (dayChanged) {
-    v.lastPaidMonth = null;
-    delete v.nextDueDate;
+    // Se conserva el ciclo y el estado de pago: solo cambia el día dentro del mismo mes.
+    v.nextDueDate = monthlyDueDate(
+      previousDue.getFullYear(), previousDue.getMonth(), paymentDay
+    ).toISOString();
   }
 
   saveState();
@@ -1862,12 +1961,24 @@ function doUndoPay(id) {
   const idx = state.activeMonths.findIndex(x => x.id === id);
   if (idx === -1) return;
   const v = state.activeMonths[idx];
+  // ✅ FIX #7: eliminar el último registro de historial de esta placa
+  let histIdx = state.history.findIndex(h => h.vehicleId === v.id);
+  if (histIdx === -1) histIdx = state.history.findIndex(h => !h.vehicleId && h.plate === v.plate);
+  const payment = histIdx !== -1 ? state.history[histIdx] : null;
+  const previousDueDate = payment && payment.previousDueDate
+    ? new Date(payment.previousDueDate)
+    : null;
+  // Solo se usa la fecha guardada si el día de pago no cambió desde entonces;
+  // si no, se retrocede un mes desde el vencimiento actual.
+  const canUseStored = previousDueDate && !isNaN(previousDueDate.getTime())
+    && (!payment.paymentDay || Number(payment.paymentDay) === Number(v.paymentDay));
+
   v.lastPaidMonth = null;
-  delete v.nextDueDate;
+  v.nextDueDate = canUseStored
+    ? previousDueDate.toISOString()
+    : subtractCalendarMonth(getNextDueDate(v), Number(v.paymentDay)).toISOString();
   state.notifiedToday = state.notifiedToday.filter(x => x !== id);
 
-  // ✅ FIX #7: eliminar el último registro de historial de esta placa
-  const histIdx = state.history.findIndex(h => h.plate === v.plate);
   if (histIdx !== -1) {
     state.history.splice(histIdx, 1);
   }
@@ -1970,13 +2081,16 @@ function registerMes() {
     service: 'mes'
   };
 
+  const initialDueDate = monthlyDueDate(now.getFullYear(), now.getMonth(), paymentDay);
+  newVehicle.nextDueDate = initialDueDate.toISOString();
+
   if (registerSelectedStatus === 'pagado') {
     newVehicle.lastPaidMonth = monthKey(now);
     // ✅ FIX #2: usar la misma lógica unificada para calcular el próximo vencimiento
-    const baseDue = new Date(now.getFullYear(), now.getMonth(), Math.min(paymentDay, new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate()), 23, 59, 59, 999);
-    newVehicle.nextDueDate = addCalendarMonth(baseDue).toISOString();
+    newVehicle.nextDueDate = addCalendarMonth(initialDueDate, paymentDay).toISOString();
     state.history.unshift({
       id: uid('hist'),
+      vehicleId: newVehicle.id,
       plate,
       type: selectedTypes.mes,
       service: 'Mes (Mensualidad)',
@@ -1987,7 +2101,8 @@ function registerMes() {
       timestamp: Date.now(),
       customer: name,
       phone: phone,
-      paymentDay: paymentDay
+      paymentDay: paymentDay,
+      previousDueDate: initialDueDate.toISOString()
     });
   }
 
@@ -2041,10 +2156,9 @@ function payMonthly(id) {
 
   const now = new Date();
   const currentDue = getNextDueDate(v);
-  const todayStart = new Date(now);
-  todayStart.setHours(0, 0, 0, 0);
-  const extensionBase = currentDue > todayStart ? currentDue : now;
-  const renewedDue = addCalendarMonth(extensionBase);
+  // Cada pago cubre un mes: el vencimiento avanza un mes sobre el día de pago
+  // fijo del cliente (sin importar si pagó antes, a tiempo o con atraso).
+  const renewedDue = addCalendarMonth(currentDue, Number(v.paymentDay) || currentDue.getDate());
   v.nextDueDate = renewedDue.toISOString();
   v.lastPaidMonth = monthKey(now);
 
@@ -2052,6 +2166,7 @@ function payMonthly(id) {
 
   state.history.unshift({
     id: uid('hist'),
+    vehicleId: v.id,
     plate: v.plate,
     type: v.type,
     service: 'Mes (Mensualidad)',
@@ -2062,7 +2177,8 @@ function payMonthly(id) {
     timestamp: Date.now(),
     customer: v.name || '',
     phone: v.phone || '',
-    paymentDay: v.paymentDay || ''
+    paymentDay: v.paymentDay || '',
+    previousDueDate: currentDue.toISOString()
   });
 
   saveState();
@@ -2074,7 +2190,7 @@ function payMonthly(id) {
     <p style="margin-bottom:16px;text-align:center">Mensualidad renovada para <b>${escapeHtml(v.plate)}</b>${v.name ? ' · ' + escapeHtml(v.name) : ''}.</p>
     <div class="summary-row total"><span class="k">Registrado:</span><span class="v">${fmtMoney(amount)}</span></div>
     <div class="summary-row"><span class="k">Próximo vencimiento:</span><span class="v">${fmtDate(nextDue)}</span></div>
-    <div class="summary-row"><span class="k">Días restantes:</span><span class="v">${nextDays} día${nextDays !== 1 ? 's' : ''}</span></div>`;
+    <div class="summary-row"><span class="k">Estado:</span><span class="v">${dueLabel(nextDays)}</span></div>`;
   showModal('Mensualidad Renovada', body, ICONS.checkCircle, `
     <button class="btn btn-cancel-text" onclick="confirmUndoPayDirect('${v.id}')">${ICONS.undo} Deshacer</button>
     <button class="btn btn-primary" onclick="closeModal()">Aceptar</button>
@@ -2470,14 +2586,16 @@ function importJSON(event) {
         throw new Error('El archivo no tiene la estructura esperada');
       }
 
-      // Normalizar placas
-      imported.activeMonths.forEach(v => { v.plate = normalizePlate(v.plate); });
+      // Normalizar vehículos y anclar las fechas de vencimiento de respaldos antiguos
+      normalizeMonthlyVehicles(imported.activeMonths);
+      pendingImportFixed = lastRealignedCount;
       imported.history.forEach(h => { h.plate = normalizePlate(h.plate); });
 
       // Fusionar settings con defaults
       imported.settings = { ...defaultState().settings, ...(imported.settings || {}) };
       imported.notifiedToday = imported.notifiedToday || [];
       imported.notifiedTodayDate = todayKey();
+      pendingImport = imported;
 
       showModal('Importar respaldo',
         `<p style="text-align:center;font-size:17px;margin-bottom:12px">
@@ -2486,13 +2604,14 @@ function importJSON(event) {
         <div style="background:var(--border);border-radius:12px;padding:14px;text-align:center">
           <div style="font-weight:800;font-size:18px;color:var(--text)">${imported.activeMonths.length} vehículo(s)</div>
           <div style="font-size:15px;color:var(--text-muted);margin-top:4px">${imported.history.length} registro(s) de historial</div>
+          ${pendingImportFixed > 0 ? `<div style="font-size:14px;color:var(--warn);margin-top:8px;font-weight:700">${pendingImportFixed} vencimiento(s) se ajustarán a su día de pago</div>` : ''}
         </div>
         <p style="text-align:center;font-size:14px;color:var(--danger);margin-top:14px;font-weight:600">
           ¿Deseas continuar?
         </p>`,
         ICONS.upload,
         `<button class="btn btn-ghost" onclick="closeModal()">Cancelar</button>
-         <button class="btn btn-accent" onclick='applyImport(${JSON.stringify(JSON.stringify(imported))})'>${ICONS.check} Importar</button>`,
+         <button class="btn btn-accent" onclick="applyImport()">${ICONS.check} Importar</button>`,
         'var(--warn-bg)');
     } catch (err) {
       console.error(err);
@@ -2514,7 +2633,8 @@ function importJSON(event) {
 // ✅ FIX #1: aplicar importación
 function applyImport(importedJson) {
   try {
-    const imported = JSON.parse(importedJson);
+    const imported = importedJson ? JSON.parse(importedJson) : pendingImport;
+    if (!imported) throw new Error('No hay respaldo pendiente');
     state = { ...defaultState(), ...imported };
     if (!state.activeMonths) state.activeMonths = [];
     if (!state.history) state.history = [];
@@ -2522,10 +2642,12 @@ function applyImport(importedJson) {
     if (!state.notifiedTodayDate) state.notifiedTodayDate = todayKey();
     if (!state.settings) state.settings = defaultState().settings;
     if (!state.settings.reminderMessage) state.settings.reminderMessage = DEFAULT_MESSAGE;
+    normalizeMonthlyVehicles(state.activeMonths);
 
     saveState();
     applySettings();
     closeModal();
+    pendingImport = null;
     render();
     showToast('Respaldo importado correctamente');
   } catch (e) {
@@ -2593,6 +2715,10 @@ function initApp() {
   loadState();
   applySettings();
   render();
+  if (pendingMigrationToast > 0) {
+    showToast('Se ajustaron ' + pendingMigrationToast + ' vencimientos a su día de pago');
+    pendingMigrationToast = 0;
+  }
 
   // ✅ FIX #1: listeners del menú y navegación
   const btnMenu = $('#btnMenu');
@@ -2622,6 +2748,18 @@ function initApp() {
       if (tab) switchTab(tab);
     });
   });
+
+  // Recalcular días restantes si la app queda abierta y cambia el día
+  let lastRenderedDay = todayKey();
+  const refreshIfDayChanged = () => {
+    const t = todayKey();
+    if (t === lastRenderedDay) return;
+    lastRenderedDay = t;
+    if (state.currentTab !== 'registrar') render();
+  };
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshIfDayChanged(); });
+  window.addEventListener('focus', refreshIfDayChanged);
+  setInterval(refreshIfDayChanged, 60000);
 
   // Cerrar modal con clic fuera
   const modalWrap = $('#modalWrap');
